@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>歩く駒将棋 〜5五将棋〜</title>
+<style>
+ body { margin: 0; background: #141824; color: #f0ead8; font-family: sans-serif; text-align: center; }
+ canvas { background: #20263a; touch-action: none; display: block; margin: 0 auto; width: 100%; max-width: 480px; height: auto; }
+ p.note { font-size: 12.5px; color: #9fb2d8; margin: 8px 12px; }
+</style>
+</head>
+<body>
+<canvas id="cv" width="480" height="720"></canvas>
+<p class="note">5五将棋。先手・後手を選んで対局します。駒をタップ→行き先をタップ。駒は自分で歩いて移動し、取るときは小さなバトルをします。持ち駒は駒台をタップして打てます。打ち歩詰めは反則負け、千日手は先後を変えて打ち直しです。</p>
+<script>
+'use strict';
+// ================= ルール部 =================
+const NAMES = { OU: '玉', KIN: '金', GIN: '銀', KAKU: '角', HI: '飛', FU: '歩' };
+const PROMO_OF = { FU: 'TO', GIN: 'NG', KAKU: 'UMA', HI: 'RYU' };
+const BASE_OF = { TO: 'FU', NG: 'GIN', UMA: 'KAKU', RYU: 'HI' };
+const DISP = { OU: '玉', KIN: '金', GIN: '銀', KAKU: '角', HI: '飛', FU: '歩', TO: 'と', NG: '全', UMA: '馬', RYU: '龍' };
+const VALUES = { FU: 100, GIN: 320, KIN: 360, KAKU: 520, HI: 560, OU: 0, TO: 360, NG: 360, UMA: 700, RYU: 760 };
+let pieceSeq = 1;
+function mkPiece(t, owner) { return { id: pieceSeq++, t, owner, px: 0, py: 0, ox: 0, oy: 0, promoT: 0 }; }
+const S = { board: [], stand: { S: {}, G: {} }, turn: 'S', winner: null, endReason: '', pendingStand: null, history: {}, draw: false, posLog: [], sennichite: null };
+function emptyBoard() { return Array.from({ length: 5 }, () => Array(5).fill(null)); }
+function newGame() {
+ S.board = emptyBoard();
+ S.stand = { S: {}, G: {} };
+ S.turn = 'S'; S.winner = null; S.endReason = ''; S.pendingStand = null;
+ S.history = {}; S.draw = false; S.posLog = []; S.sennichite = null;
+ const backS = ['HI', 'KAKU', 'OU', 'GIN', 'KIN'];
+ const backG = ['KIN', 'GIN', 'OU', 'KAKU', 'HI'];
+ for (let x = 0; x < 5; x++) {
+   S.board[4][x] = mkPiece(backS[x] === 'OU' ? 'OU' : backS[x], 'S');
+   S.board[0][x] = mkPiece(backG[x], 'G');
+ }
+ // 先手の玉は「王」表示にするため印をつける
+ S.board[4][2].isKing = true;
+ S.board[3][2] = mkPiece('FU', 'S');
+ S.board[1][2] = mkPiece('FU', 'G');
+ recordPosition(null, false); // 初期局面を1回目として記録
+}
+function inB(x, y) { return x >= 0 && x < 5 && y >= 0 && y < 5; }
+function fwd(owner) { return owner === 'S' ? -1 : 1; }
+function lastRank(owner) { return owner === 'S' ? 0 : 4; }
+// 1マス移動の方向リスト（その駒の種類・成り状態による）
+function stepDirs(p) {
+ const d = fwd(p.owner);
+ const gold = [[0, d], [-1, d], [1, d], [-1, 0], [1, 0], [0, -d]];
+ switch (p.t) {
+  case 'FU': return [[0, d]];
+  case 'GIN': return [[0, d], [-1, d], [1, d], [-1, -d], [1, -d]];
+  case 'KIN': case 'TO': case 'NG': return gold;
+  case 'OU': return [[0, 1], [0, -1], [1, 0], [-1, 0], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  case 'UMA': return [[0, 1], [0, -1], [1, 0], [-1, 0]];
+  case 'RYU': return [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+ }
+ return [];
+}
+function slideDirs(p) {
+ switch (p.t) {
+  case 'KAKU': case 'UMA': return [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+  case 'HI': case 'RYU': return [[0, 1], [0, -1], [1, 0], [-1, 0]];
+ }
+ return [];
+}
+function pseudoMovesFrom(bd, x, y) {
+ const p = bd[y][x];
+ if (!p) return [];
+ const out = [];
+ for (const [dx, dy] of stepDirs(p)) {
+  const nx = x + dx, ny = y + dy;
+  if (inB(nx, ny) && (!bd[ny][nx] || bd[ny][nx].owner !== p.owner)) out.push({ fx: x, fy: y, tx: nx, ty: ny });
+ }
+ for (const [dx, dy] of slideDirs(p)) {
+  let nx = x, ny = y;
+  while (true) {
+   nx += dx; ny += dy;
+   if (!inB(nx, ny)) break;
+   if (bd[ny][nx]) { if (bd[ny][nx].owner !== p.owner) out.push({ fx: x, fy: y, tx: nx, ty: ny }); break; }
+   out.push({ fx: x, fy: y, tx: nx, ty: ny });
+  }
+ }
+ return out;
+}
+function kingPos(bd, owner) {
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) { const p = bd[y][x]; if (p && p.t === 'OU' && p.owner === owner) return { x, y }; }
+ return null;
+}
+function inCheck(bd, owner) {
+ const k = kingPos(bd, owner);
+ if (!k) return false;
+ const foe = owner === 'S' ? 'G' : 'S';
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+  const p = bd[y][x];
+  if (p && p.owner === foe) for (const m of pseudoMovesFrom(bd, x, y)) if (m.tx === k.x && m.ty === k.y) return true;
+ }
+ return false;
+}
+function canPromote(p, fy, ty) {
+ if (!PROMO_OF[p.t]) return false;
+ const z = lastRank(p.owner);
+ return ty === z || fy === z;
+}
+function mustPromote(p, ty) { return p.t === 'FU' && ty === lastRank(p.owner); }
+// 実際に指す（盤面・駒台・勝敗を更新）。取った駒オブジェクトを返す
+function applyMoveLogical(m) {
+ const bd = S.board;
+ let captured = null;
+ if (m.drop) {
+  S.stand[S.turn][m.drop]--;
+  bd[m.ty][m.tx] = mkPiece(m.drop, S.turn);
+ } else {
+  const p = bd[m.fy][m.fx];
+  captured = bd[m.ty][m.tx];
+  if (captured) {
+   const base = BASE_OF[captured.t] || captured.t;
+   S.stand[S.turn][base] = (S.stand[S.turn][base] || 0) + 1;
+  }
+  bd[m.ty][m.tx] = p; bd[m.fy][m.fx] = null;
+  if (m.promote || mustPromote(p, m.ty)) { p.t = PROMO_OF[p.t]; p.promoT = 1; }
+ }
+ const mover = S.turn;
+ S.turn = S.turn === 'S' ? 'G' : 'S';
+ if (m.foul) { // 打ち歩詰めは反則負け（指した側の負け）
+  S.winner = S.turn; S.endReason = '打ち歩詰め';
+  return captured;
+ }
+ if (legalMoves(S.turn).length === 0) { S.winner = mover; S.endReason = inCheck(S.board, S.turn) ? '詰み' : '行き場なし'; }
+ else {
+  recordPosition(mover, inCheck(S.board, S.turn)); // 千日手判定（王手をかけたかも記録）
+  if (S.sennichite) {
+   if (S.sennichite.type === 'perpetual') { S.winner = S.sennichite.loser === 'S' ? 'G' : 'S'; S.endReason = '連続王手の千日手'; }
+   else { S.draw = true; S.endReason = '千日手'; }
+  }
+ }
+ return captured;
+}
+// 局面キー（盤面＋手番＋駒台）。千日手の同一局面判定に使う
+function positionKey() {
+ let s = S.turn + '|';
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) { const p = S.board[y][x]; s += p ? p.owner + p.t : '.'; s += ','; }
+ s += '|';
+ for (const o of ['S', 'G']) { for (const t of ['FU', 'GIN', 'KIN', 'KAKU', 'HI']) s += (S.stand[o][t] || 0) + ','; s += ';'; }
+ return s;
+}
+function recordPosition(mover, gaveCheck) {
+ if (!S.history) S.history = {};
+ if (!S.posLog) S.posLog = [];
+ const k = positionKey();
+ S.history[k] = (S.history[k] || 0) + 1;
+ S.posLog.push({ k, mover: mover || null, check: !!gaveCheck });
+ // 同一局面4回目で千日手。最後の1周期で一方だけが毎回王手をかけていたら、その側の負け（連続王手）
+ if (S.history[k] >= 4 && !S.sennichite) {
+  const occ = [];
+  S.posLog.forEach((e, i) => { if (e.k === k) occ.push(i); });
+  const start = occ.length >= 2 ? occ[occ.length - 2] : 0;
+  const cycle = S.posLog.slice(start + 1);
+  let loser = null;
+  for (const side of ['S', 'G']) {
+   const ms = cycle.filter(e => e.mover === side);
+   if (ms.length > 0 && ms.every(e => e.check)) { if (loser) loser = null; else loser = side; }
+  }
+  S.sennichite = loser ? { type: 'perpetual', loser } : { type: 'restart' };
+ }
+}
+// 合法手（自玉の王手を回避し、相手の玉は取らない）
+// includeFoul=true のとき、打ち歩詰めになる歩打ちを foul:true を付けて含める（プレイヤーが反則を指せるようにするため。AIは使わない）
+function legalMoves(owner, skipUchifu, includeFoul) {
+ const bd = S.board, out = [];
+ const tryMove = (m, isDrop, pieceT) => {
+  // do
+  let cap = null, oldT = null;
+  if (isDrop) { bd[m.ty][m.tx] = { t: pieceT, owner }; }
+  else { cap = bd[m.ty][m.tx]; const p = bd[m.fy][m.fx]; oldT = p.t; bd[m.ty][m.tx] = p; bd[m.fy][m.fx] = null; if (m.promote) p.t = PROMO_OF[p.t]; }
+  const okSafe = !inCheck(bd, owner);
+  // undo
+  if (isDrop) { bd[m.ty][m.tx] = null; }
+  else { const p = bd[m.ty][m.tx]; p.t = oldT; bd[m.fy][m.fx] = p; bd[m.ty][m.tx] = cap; }
+  return okSafe;
+ };
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+  const p = bd[y][x];
+  if (!p || p.owner !== owner) continue;
+  for (const m of pseudoMovesFrom(bd, x, y)) {
+   const tgt = bd[m.ty][m.tx];
+   if (tgt && tgt.t === 'OU') continue; // 玉は取らない
+   const prom = canPromote(p, m.fy, m.ty);
+   if (prom && !mustPromote(p, m.ty)) {
+    const m2 = { ...m, promote: true };
+    if (tryMove(m2, false)) out.push(m2);
+    const m3 = { ...m, promote: false };
+    if (tryMove(m3, false)) out.push(m3);
+   } else {
+    const m1 = { ...m, promote: mustPromote(p, m.ty) };
+    if (tryMove(m1, false)) out.push(m1);
+   }
+  }
+ }
+ // 打ち
+ for (const t of Object.keys(S.stand[owner])) {
+  if (!S.stand[owner][t]) continue;
+  for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+   if (bd[y][x]) continue;
+   if (t === 'FU') {
+    if (y === lastRank(owner)) continue; // 行き場のない歩
+    let nifu = false;
+    for (let yy = 0; yy < 5; yy++) { const q = bd[yy][x]; if (q && q.owner === owner && q.t === 'FU') nifu = true; }
+    if (nifu) continue; // 二歩
+   }
+   const m = { drop: t, tx: x, ty: y, promote: false };
+   if (!tryMove(m, true, t)) continue;
+   if (t === 'FU' && !skipUchifu) {
+    // 打ち歩詰め：歩を打って王手をかけ、相手に合法手がなくなれば反則。
+    // skipUchifu時は相手の逃げ手の判定で相手自身の打ち歩詰めを数えない近似（無限再帰を避けるため）
+    const foe = owner === 'S' ? 'G' : 'S';
+    bd[y][x] = { t: 'FU', owner };
+    const isUchifu = inCheck(bd, foe) && legalMoves(foe, true).length === 0;
+    bd[y][x] = null;
+    if (isUchifu) {
+     if (includeFoul) out.push({ ...m, foul: true });
+     continue;
+    }
+   }
+   out.push(m);
+  }
+ }
+ return out;
+}
+// ================= AI（読みの深さ最大4手＋取り合い読み） =================
+const MATE = 100000;
+let searchNodes = 0, searchAbort = false, searchDeadline = 0;
+function evaluate() {
+ let sc = 0;
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+  const p = S.board[y][x];
+  if (!p) continue;
+  let v = VALUES[p.t];
+  if (p.t === 'FU' || p.t === 'GIN' || p.t === 'KIN') { // 前進ボーナス（成り込みに近づく）
+   const adv = p.owner === 'S' ? 3 - y : y - 1;
+   if (adv > 0) v += adv * 6;
+  }
+  sc += (p.owner === 'S' ? 1 : -1) * v;
+ }
+ for (const o of ['S', 'G']) for (const t of Object.keys(S.stand[o])) sc += (o === 'S' ? 1 : -1) * (S.stand[o][t] || 0) * VALUES[t] * 1.05;
+ return sc;
+}
+function doMove(m, owner) {
+ const bd = S.board, rec = { cap: null, oldT: null, capBase: null };
+ if (m.drop) { S.stand[owner][m.drop]--; bd[m.ty][m.tx] = { t: m.drop, owner }; }
+ else {
+  rec.cap = bd[m.ty][m.tx];
+  const p = bd[m.fy][m.fx];
+  bd[m.ty][m.tx] = p; bd[m.fy][m.fx] = null;
+  if (rec.cap) { rec.capBase = BASE_OF[rec.cap.t] || rec.cap.t; S.stand[owner][rec.capBase] = (S.stand[owner][rec.capBase] || 0) + 1; }
+  if (m.promote) { rec.oldT = p.t; p.t = PROMO_OF[p.t]; }
+ }
+ return rec;
+}
+function undoMove(m, owner, rec) {
+ const bd = S.board;
+ if (m.drop) { bd[m.ty][m.tx] = null; S.stand[owner][m.drop]++; }
+ else {
+  const p = bd[m.ty][m.tx];
+  if (rec.oldT) p.t = rec.oldT;
+  bd[m.fy][m.fx] = p; bd[m.ty][m.tx] = rec.cap;
+  if (rec.cap) S.stand[owner][rec.capBase]--;
+ }
+}
+function orderMoves(moves) {
+ for (const m of moves) {
+  let s = Math.random() * 2;
+  if (!m.drop) {
+   const tgt = S.board[m.ty][m.tx];
+   if (tgt) s += VALUES[tgt.t] * 10 - VALUES[S.board[m.fy][m.fx].t] / 10;
+   if (m.promote) s += 60;
+  }
+  m._s = s;
+ }
+ moves.sort((a, b) => b._s - a._s);
+}
+function quiesce(alpha, beta, owner, ply) {
+ searchNodes++;
+ const standPat = evaluate() * (owner === 'S' ? 1 : -1);
+ if (ply > 6) return standPat;
+ if (standPat >= beta) return beta;
+ if (standPat > alpha) alpha = standPat;
+ const caps = legalMoves(owner).filter(mv => !mv.drop && S.board[mv.ty][mv.tx]);
+ orderMoves(caps);
+ const next = owner === 'S' ? 'G' : 'S';
+ for (const m of caps) {
+  const rec = doMove(m, owner);
+  const sc = -quiesce(-beta, -alpha, next, ply + 1);
+  undoMove(m, owner, rec);
+  if (searchAbort) return alpha;
+  if (sc >= beta) return beta;
+  if (sc > alpha) alpha = sc;
+ }
+ return alpha;
+}
+function negamax(depth, alpha, beta, owner, ply) {
+ if ((++searchNodes & 1023) === 0 && Date.now() > searchDeadline) searchAbort = true;
+ if (searchAbort) return 0;
+ if (depth === 0) return quiesce(alpha, beta, owner, ply);
+ const moves = legalMoves(owner);
+ if (!moves.length) return -MATE + ply; // 詰み・行き場なしは負け
+ orderMoves(moves);
+ const next = owner === 'S' ? 'G' : 'S';
+ let best = -Infinity;
+ for (const m of moves) {
+  const rec = doMove(m, owner);
+  const sc = -negamax(depth - 1, -beta, -alpha, next, ply + 1);
+  undoMove(m, owner, rec);
+  if (searchAbort) return 0;
+  if (sc > best) best = sc;
+  if (sc > alpha) alpha = sc;
+  if (alpha >= beta) break;
+ }
+ return best;
+}
+function aiChoose(owner) {
+ const moves = legalMoves(owner);
+ if (!moves.length) return null;
+ if (moves.length === 1) return moves[0];
+ searchDeadline = Date.now() + 1600;
+ const next = owner === 'S' ? 'G' : 'S';
+ let bestMove = moves[0];
+ for (let depth = 1; depth <= 4; depth++) {
+  searchAbort = false; searchNodes = 0;
+  orderMoves(moves);
+  let curBest = null, curScore = -Infinity, completed = true;
+  for (const m of moves) {
+   const rec = doMove(m, owner);
+   const sc = -negamax(depth - 1, -Infinity, Infinity, next, 1) + Math.random() * 5;
+   undoMove(m, owner, rec);
+   if (searchAbort) { completed = false; break; }
+   if (sc > curScore) { curScore = sc; curBest = m; }
+  }
+  if (completed && curBest) bestMove = curBest;
+  if (searchAbort) break;
+ }
+ return bestMove;
+}
+</script>
+
+<script>
+'use strict';
+// ================= 描画・アニメーション（演出強化版） =================
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const OX = 55, OY = 140, CELL = 74;
+// プレイヤーの手番側（'S'=先手 / 'G'=後手）。後手のときは盤を180度回して表示する
+let playerSide = 'S';
+const aiSide = () => playerSide === 'S' ? 'G' : 'S';
+let sidePick = true; // 対局開始前の先後選択中
+const score = { win: 0, loss: 0, draw: 0 };
+let scoreCounted = false;
+const cellC = (x, y) => {
+ if (playerSide === 'G') { x = 4 - x; y = 4 - y; }
+ return { px: OX + x * CELL + CELL / 2, py: OY + y * CELL + CELL / 2 };
+};
+const STAND_TYPES = ['FU', 'GIN', 'KIN', 'KAKU', 'HI'];
+function standPos(owner, type, idx) {
+ const ti = STAND_TYPES.indexOf(type);
+ return { px: 128 + ti * 60 + idx * 11, py: owner === playerSide ? 556 : 96 };
+}
+let hits = [];
+function hit(x, y, w, h, fn) { hits.push({ x, y, w, h, fn }); }
+let anim = null, dying = null, burstT = 0, busy = false;
+let selected = null, selTargets = [], selStand = null, promoModal = null;
+let particles = [], pops = [], shakeT = 0, bannerT = 0, bannerText = '', celebrateT = 0, T = 0, soundOn = true;
+let AC = null, noiseBuf = null;
+function tone(f, d, type, g, delay) {
+ if (!soundOn) return;
+ try {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  const t0 = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), gn = AC.createGain();
+  o.type = type || 'sine'; o.frequency.value = f;
+  gn.gain.setValueAtTime(g || 0.04, t0);
+  gn.gain.exponentialRampToValueAtTime(0.001, t0 + d);
+  o.connect(gn); gn.connect(AC.destination);
+  o.start(t0); o.stop(t0 + d);
+ } catch (e) {}
+}
+function noiseHit(d, g, delay) {
+ if (!soundOn) return;
+ try {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  if (!noiseBuf) { noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.3, AC.sampleRate); const ch = noiseBuf.getChannelData(0); for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1; }
+  const t0 = AC.currentTime + (delay || 0);
+  const src = AC.createBufferSource(); src.buffer = noiseBuf;
+  const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900;
+  const gn = AC.createGain();
+  gn.gain.setValueAtTime(g || 0.12, t0);
+  gn.gain.exponentialRampToValueAtTime(0.001, t0 + d);
+  src.connect(f); f.connect(gn); gn.connect(AC.destination);
+  src.start(t0); src.stop(t0 + d);
+ } catch (e) {}
+}
+// ---------- パーティクル・ポップ文字 ----------
+function spawnDust(x, y, n) {
+ for (let i = 0; i < (n || 2); i++) particles.push({ shape: 'c', x: x + (Math.random() * 22 - 11), y, vx: Math.random() * 26 - 13, vy: -Math.random() * 22 - 4, g: -6, life: 0.5, max: 0.5, size: 3 + Math.random() * 3.5, color: '216,196,150' });
+}
+function spawnBurst(x, y) {
+ for (let i = 0; i < 16; i++) { const a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 130; particles.push({ shape: 's', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, g: 130, life: 0.5, max: 0.5, size: 4 + Math.random() * 4, color: '255,170,60', rot: Math.random() * 3 }); }
+ particles.push({ shape: 'r', x, y, vx: 0, vy: 0, g: 0, life: 0.32, max: 0.32, size: 6, color: '255,120,50' });
+}
+function spawnSparkles(x, y) {
+ for (let i = 0; i < 12; i++) particles.push({ shape: 's', x: x + (Math.random() * 44 - 22), y: y + (Math.random() * 20 - 10), vx: Math.random() * 16 - 8, vy: -26 - Math.random() * 30, g: -8, life: 0.8, max: 0.8, size: 3.5 + Math.random() * 3.5, color: '255,215,106', rot: Math.random() * 3 });
+}
+function pop(text, x, y, size, color) { pops.push({ text, x, y, t: 0, dur: 1.05, size: size || 30, color: color || '#fff' }); }
+function banner(text) { bannerText = text; bannerT = 1.15; }
+// ---------- 位置同期 ----------
+function syncVisuals() {
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+  const p = S.board[y][x];
+  if (!p) continue;
+  if (anim && anim.piece === p) continue;
+  const c = cellC(x, y);
+  p.px = c.px; p.py = c.py;
+  if (!(anim && (anim.attacker === p || anim.defender === p))) { p.ox = 0; p.oy = 0; }
+ }
+}
+// ---------- 移動アニメーション ----------
+function startMoveAnim(m, after) {
+ busy = true;
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) { const q = S.board[y][x]; if (q) { q.face = 'normal'; q.flash = 0; q.spin = 0; } }
+ const finish = () => { busy = false; if (after) after(); };
+ if (m.drop) {
+  const owner = S.turn;
+  applyMoveLogical(m);
+  const p = S.board[m.ty][m.tx];
+  const from = standPos(owner, m.drop, Math.max(0, (S.stand[owner][m.drop] || 0)));
+  const to = cellC(m.tx, m.ty);
+  p.px = from.px; p.py = from.py;
+  anim = { kind: 'drop', piece: p, fx: from.px, fy: from.py, tx: to.px, ty: to.py, gx: m.tx, gy: m.ty, t: 0, dur: 0.5, onDone: () => { p.squash = 1; spawnDust(to.px, to.py + 26, 5); noiseHit(0.1, 0.06); tone(500, 0.06, 'triangle', 0.04); finish(); } };
+  return;
+ }
+ const mover = S.board[m.fy][m.fx];
+ const capturedBefore = S.board[m.ty][m.tx];
+ const fromC = cellC(m.fx, m.fy), toC = cellC(m.tx, m.ty);
+ mover.lookDx = Math.sign(m.tx - m.fx);
+ applyMoveLogical(m);
+ const distPx = Math.hypot(toC.px - fromC.px, toC.py - fromC.py);
+ anim = { kind: 'walk', piece: mover, fx: fromC.px, fy: fromC.py, tx: toC.px, ty: toC.py, t: 0, dur: 0.3 + distPx / 300, lastStep: 0, onDone: () => {
+  mover.lookDx = 0;
+  if (mover.promoT > 0) { // 成りの演出
+   spawnSparkles(mover.px, mover.py - 10);
+   pop('成った！', mover.px, mover.py - 56, 30, '#ffd76a');
+   tone(523, 0.1, 'triangle', 0.05); tone(659, 0.1, 'triangle', 0.05, 0.09); tone(784, 0.16, 'triangle', 0.05, 0.18);
+  }
+  if (!capturedBefore) { finish(); return; }
+  dying = capturedBefore;
+  dying.face = 'scared';
+  const base = BASE_OF[dying.t] || dying.t;
+  S.pendingStand = { owner: mover.owner, type: base };
+  anim = { kind: 'charge', attacker: mover, defender: dying, t: 0, dur: 0.62, impacted: false, onDone: () => {
+   const cnt = S.stand[mover.owner][base] || 1;
+   const to = standPos(mover.owner, base, cnt - 1);
+   const from = cellC(m.tx, m.ty);
+   dying.px = from.px; dying.py = from.py;
+   anim = { kind: 'fly', piece: dying, fx: from.px, fy: from.py, tx: to.px, ty: to.py, t: 0, dur: 0.7, onDone: () => {
+    spawnDust(to.px, to.py + 14, 4);
+    dying = null; S.pendingStand = null;
+    tone(440, 0.06, 'triangle', 0.04);
+    finish();
+   } };
+  } };
+ } };
+}
+function doImpact(a, d) {
+ burstT = 0.3; shakeT = 0.32;
+ spawnBurst(d.px, d.py - 6);
+ pop(['バン！', 'ドカッ！', 'ガシャン！'][Math.floor(Math.random() * 3)], d.px, d.py - 52, 34, '#ffb050');
+ noiseHit(0.22, 0.16); tone(95, 0.18, 'square', 0.07, 0.01);
+ d.flash = 1; d.face = 'dizzy';
+}
+function update(dt) {
+ T += dt;
+ if (burstT > 0) burstT -= dt;
+ if (shakeT > 0) shakeT -= dt;
+ if (bannerT > 0) bannerT -= dt;
+ if (celebrateT > 0) celebrateT -= dt;
+ for (const pt of particles) { pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += (pt.g || 0) * dt; pt.life -= dt; }
+ particles = particles.filter(pt => pt.life > 0);
+ for (const pp of pops) pp.t += dt;
+ pops = pops.filter(pp => pp.t < pp.dur);
+ const decay = (p) => { if (!p) return; if (p.promoT > 0) p.promoT = Math.max(0, p.promoT - dt * 0.9); if (p.flash > 0) p.flash = Math.max(0, p.flash - dt * 2.4); if (p.squash > 0) p.squash = Math.max(0, p.squash - dt * 3); };
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) decay(S.board[y][x]);
+ decay(dying);
+ if (!anim) return;
+ anim.t += dt;
+ const pr = Math.min(1, anim.t / anim.dur);
+ if (anim.kind === 'walk') {
+  const p = anim.piece;
+  p.px = anim.fx + (anim.tx - anim.fx) * pr;
+  p.py = anim.fy + (anim.ty - anim.fy) * pr;
+  const traveled = pr * Math.hypot(anim.tx - anim.fx, anim.ty - anim.fy);
+  p.stepPh = traveled / 24;
+  const st = Math.floor(p.stepPh);
+  if (st !== anim.lastStep) { anim.lastStep = st; tone(280 + Math.random() * 60, 0.03, 'triangle', 0.014); if (Math.random() < 0.7) spawnDust(p.px, p.py + 30, 1); }
+ } else if (anim.kind === 'charge') {
+  const a = anim.attacker, d = anim.defender, fw = fwd(a.owner);
+  a.face = 'attack';
+  if (pr < 0.35) { const k = pr / 0.35; a.oy = -fw * 11 * k; a.ox = 0; }
+  else if (pr < 0.5) { const k = (pr - 0.35) / 0.15; a.oy = fw * (-11 + 27 * k); if (Math.random() < 0.8) particles.push({ shape: 'l', x: a.px + (Math.random() * 30 - 15), y: a.py + (Math.random() * 26 - 13), vx: 0, vy: 0, g: 0, life: 0.16, max: 0.16, size: 16, color: '200,220,255' }); }
+  else {
+   if (!anim.impacted) { anim.impacted = true; doImpact(a, d); }
+   const k = (pr - 0.5) / 0.5;
+   a.oy = fw * 16 * (1 - k);
+   d.ox = Math.sin(anim.t * 48) * 4.5 * (1 - k);
+  }
+ } else if (anim.kind === 'fly') {
+  anim.piece.px = anim.fx + (anim.tx - anim.fx) * pr;
+  anim.piece.py = anim.fy + (anim.ty - anim.fy) * pr - Math.sin(pr * Math.PI) * 120;
+  anim.piece.spin = (anim.piece.spin || 0) + dt * 15;
+ } else if (anim.kind === 'drop') {
+  anim.piece.px = anim.fx + (anim.tx - anim.fx) * pr;
+  anim.piece.py = anim.fy + (anim.ty - anim.fy) * pr - Math.sin(pr * Math.PI) * 56;
+ }
+ if (pr >= 1) { const cb = anim.onDone; anim = null; if (cb) cb(); }
+}
+// ---------- 駒の描画 ----------
+function drawPiece(g, p, scale, walking) {
+ let sc = scale * (1 + (p.promoT > 0 ? 0.22 * Math.sin(p.promoT * Math.PI) : 0));
+ const w = 54 * sc, h = 62 * sc;
+ const stepSin = Math.sin((p.stepPh || 0) * Math.PI);
+ let bob = 0;
+ if (walking) bob = -Math.abs(stepSin) * 4.5;
+ else if (celebrateT > 0 && S.winner === p.owner) bob = -Math.abs(Math.sin(T * 6 + p.id)) * 7;
+ else bob = Math.sin(T * 2 + (p.id || 0) * 1.3) * 0.9;
+ const cxp = p.px + (p.ox || 0), cyp = p.py + (p.oy || 0) + bob;
+ if (walking) {
+  g.fillStyle = '#5e4630';
+  const ph = stepSin * 6 * sc;
+  g.beginPath(); g.ellipse(cxp - 11 * sc + ph, cyp + h / 2 + 1, 7.5 * sc, 4 * sc, 0, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.ellipse(cxp + 11 * sc - ph, cyp + h / 2 + 1, 7.5 * sc, 4 * sc, 0, 0, Math.PI * 2); g.fill();
+ }
+ g.fillStyle = 'rgba(40,26,10,0.25)';
+ g.beginPath(); g.ellipse(cxp, p.py + (p.oy || 0) + h / 2 + 4, w * 0.46, 5.5 * sc, 0, 0, Math.PI * 2); g.fill();
+ g.save();
+ g.translate(cxp, cyp);
+ if (p.spin) g.rotate(p.spin);
+ if (walking) g.rotate(stepSin * 0.07);
+ if (p.squash) { g.scale(1 + 0.22 * p.squash, 1 - 0.3 * p.squash); }
+ if ((p.owner === 'G') !== (playerSide === 'G')) g.rotate(Math.PI); // 向こう側の駒は逆さに
+ g.beginPath();
+ g.moveTo(0, -h / 2);
+ g.lineTo(w / 2, -h / 2 + 15 * sc);
+ g.lineTo(w * 0.42, h / 2);
+ g.lineTo(-w * 0.42, h / 2);
+ g.lineTo(-w / 2, -h / 2 + 15 * sc);
+ g.closePath();
+ g.fillStyle = '#ecc987'; g.fill();
+ g.strokeStyle = '#8a6a38'; g.lineWidth = 2; g.stroke();
+ if (p.flash) { g.fillStyle = 'rgba(255,255,255,' + (p.flash * 0.7) + ')'; g.fill(); }
+ // 顔
+ const face = p.face || 'normal';
+ const ey = -h / 2 + 16 * sc, ex = 8.5 * sc;
+ const lookOff = (p.lookDx || 0) * 2 * sc;
+ g.strokeStyle = '#2b241c'; g.fillStyle = '#2b241c';
+ const blink = face === 'normal' && ((T + (p.id || 0) * 0.37) % 3.4) < 0.1;
+ for (const sgn of [-1, 1]) {
+  const exx = sgn * ex + lookOff;
+  if (face === 'dizzy') {
+   g.lineWidth = 1.8 * sc;
+   g.beginPath(); g.moveTo(exx - 3 * sc, ey - 3 * sc); g.lineTo(exx + 3 * sc, ey + 3 * sc); g.moveTo(exx + 3 * sc, ey - 3 * sc); g.lineTo(exx - 3 * sc, ey + 3 * sc); g.stroke();
+  } else if (face === 'happy' || blink) {
+   g.lineWidth = 1.8 * sc;
+   g.beginPath(); g.arc(exx, ey + 1.5 * sc, 3.4 * sc, Math.PI * 1.08, Math.PI * 1.92); g.stroke();
+  } else {
+   g.beginPath(); g.arc(exx, ey, (face === 'scared' ? 2 : 2.6) * sc, 0, Math.PI * 2); g.fill();
+  }
+  if (face === 'attack') { // 怒り眉
+   g.lineWidth = 1.8 * sc;
+   g.beginPath(); g.moveTo(exx - sgn * 4 * sc, ey - 7.5 * sc); g.lineTo(exx + sgn * 4 * sc, ey - 4.5 * sc); g.stroke();
+  }
+  if (face === 'scared' && sgn === 1) { // 汗
+   g.fillStyle = '#7ec3ee';
+   g.beginPath(); g.ellipse(ex + 8 * sc, ey + 2 * sc, 2 * sc, 3.2 * sc, 0.3, 0, Math.PI * 2); g.fill();
+   g.fillStyle = '#2b241c';
+  }
+ }
+ // 口
+ const my = -h / 2 + 27 * sc;
+ g.lineWidth = 1.7 * sc;
+ if (face === 'attack' || face === 'dizzy') { g.beginPath(); g.ellipse(0, my, 3.4 * sc, 4.2 * sc, 0, 0, Math.PI * 2); g.fill(); }
+ else if (face === 'happy') { g.beginPath(); g.ellipse(0, my - 1 * sc, 4 * sc, 3 * sc, 0, 0, Math.PI); g.fill(); }
+ else if (face === 'scared') { g.beginPath(); g.arc(0, my, 2.2 * sc, 0, Math.PI * 2); g.stroke(); }
+ else { g.beginPath(); g.arc(0, my - 2.5 * sc, 4.4 * sc, Math.PI * 0.2, Math.PI * 0.8); g.stroke(); }
+ // 文字
+ const promoted = ['TO', 'NG', 'UMA', 'RYU'].includes(p.t);
+ g.fillStyle = promoted ? '#c03a2a' : '#2b241c';
+ g.font = 'bold ' + (25 * sc) + 'px sans-serif';
+ g.textAlign = 'center';
+ const label = p.t === 'OU' && p.isKing ? '王' : DISP[p.t];
+ g.fillText(label, 0, 24 * sc);
+ g.textAlign = 'left';
+ g.restore();
+ if (p.promoT > 0) {
+  g.fillStyle = 'rgba(255,215,106,' + Math.min(1, p.promoT + 0.3) + ')';
+  g.font = '17px sans-serif';
+  g.fillText('✦', p.px - 27, p.py - 28);
+  g.fillText('✦', p.px + 15, p.py - 18);
+  g.fillText('✦', p.px - 4, p.py - 40);
+ }
+}
+function drawStand(owner) {
+ const near = owner === playerSide;
+ const y0 = near ? 524 : 62;
+ ctx.fillStyle = '#2a2118'; ctx.fillRect(104, y0, 362, 62);
+ ctx.fillStyle = '#9fb2d8'; ctx.font = '13px sans-serif';
+ ctx.fillText(near ? 'あなたの駒台' : 'AIの駒台', 14, y0 + 36);
+ for (const t of STAND_TYPES) {
+  let c = S.stand[owner][t] || 0;
+  if (S.pendingStand && S.pendingStand.owner === owner && S.pendingStand.type === t) c--;
+  for (let i = 0; i < c; i++) {
+   const pos = standPos(owner, t, i);
+   drawPiece(ctx, { t, owner, px: pos.px, py: pos.py, ox: 0, oy: 0, promoT: 0, id: i * 3 + t.length }, 0.6, false);
+  }
+  if (c > 0 && near) {
+   const pos = standPos(owner, t, 0);
+   if (selStand === t) { ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3; ctx.strokeRect(pos.px - 20, pos.py - 24, 52, 48); }
+   hit(pos.px - 20, pos.py - 24, 52, 48, () => selectStand(t));
+  }
+ }
+}
+function drawParticles() {
+ for (const pt of particles) {
+  const a = Math.max(0, pt.life / pt.max);
+  if (pt.shape === 'c') { ctx.fillStyle = 'rgba(' + pt.color + ',' + (a * 0.55) + ')'; ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size * a + 1, 0, Math.PI * 2); ctx.fill(); }
+  else if (pt.shape === 's') { ctx.fillStyle = 'rgba(' + pt.color + ',' + a + ')'; ctx.save(); ctx.translate(pt.x, pt.y); ctx.rotate(pt.rot + pt.life * 4); ctx.fillRect(-pt.size / 2, -pt.size / 2, pt.size, pt.size); ctx.restore(); }
+  else if (pt.shape === 'r') { ctx.strokeStyle = 'rgba(' + pt.color + ',' + a + ')'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(pt.x, pt.y, (1 - a) * 44 + 8, 0, Math.PI * 2); ctx.stroke(); }
+  else if (pt.shape === 'l') { ctx.strokeStyle = 'rgba(' + pt.color + ',' + (a * 0.8) + ')'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(pt.x - pt.size, pt.y); ctx.lineTo(pt.x + pt.size, pt.y); ctx.stroke(); }
+ }
+}
+function draw() {
+ hits = [];
+ ctx.fillStyle = '#20263a'; ctx.fillRect(0, 0, 480, 720);
+ ctx.save();
+ if (shakeT > 0) ctx.translate((Math.random() * 2 - 1) * 6 * shakeT * 3, (Math.random() * 2 - 1) * 5 * shakeT * 3);
+ ctx.fillStyle = '#171c2c'; ctx.fillRect(-10, -10, 500, 64);
+ ctx.fillStyle = '#f0ead8'; ctx.font = 'bold 19px sans-serif';
+ ctx.fillText('🚶 歩く駒将棋（5五）', 12, 35);
+ ctx.font = '15px sans-serif'; ctx.textAlign = 'right';
+ let status = '';
+ if (S.winner) status = S.winner === playerSide ? '🎉 あなたの勝ち（' + S.endReason + '）' : 'AIの勝ち（' + S.endReason + '）';
+ else if (S.draw) status = '千日手！先後を変えて打ち直し';
+ else if (sidePick) status = '先手・後手を選んでね';
+ else if (busy) status = '対局中…';
+ else if (S.turn === playerSide) status = inCheck(S.board, playerSide) ? '⚠ 王手がかかっています' : 'あなたの番です';
+ else status = 'AIが考え中…';
+ ctx.fillText(status, 468, 35);
+ ctx.textAlign = 'left';
+ drawStand('G');
+ ctx.fillStyle = '#dcb26e'; ctx.fillRect(OX - 8, OY - 8, CELL * 5 + 16, CELL * 5 + 16);
+ ctx.strokeStyle = '#8a6a38'; ctx.lineWidth = 2; ctx.strokeRect(OX - 8, OY - 8, CELL * 5 + 16, CELL * 5 + 16);
+ ctx.strokeStyle = 'rgba(90,64,32,0.7)'; ctx.lineWidth = 1;
+ for (let i = 0; i <= 5; i++) {
+  ctx.beginPath(); ctx.moveTo(OX + i * CELL, OY); ctx.lineTo(OX + i * CELL, OY + CELL * 5); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(OX, OY + i * CELL); ctx.lineTo(OX + CELL * 5, OY + i * CELL); ctx.stroke();
+ }
+ for (const m of selTargets) {
+  const c = cellC(m.tx, m.ty);
+  ctx.fillStyle = m.foul ? 'rgba(160,30,150,0.6)' : (S.board[m.ty][m.tx] ? 'rgba(220,70,50,0.4)' : 'rgba(60,140,70,0.45)');
+  ctx.beginPath(); ctx.arc(c.px, c.py, 13 + Math.sin(T * 5) * 2.5, 0, Math.PI * 2); ctx.fill();
+  if (m.foul) { // 打ち歩詰めになる場所（指すと反則負け）
+   ctx.fillStyle = '#fff'; ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center';
+   ctx.fillText('反', c.px, c.py + 4.5); ctx.textAlign = 'left';
+  }
+ }
+ if (selected) {
+  const c = cellC(selected.x, selected.y);
+  ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3;
+  ctx.strokeRect(c.px - CELL / 2 + 3, c.py - CELL / 2 + 3, CELL - 6, CELL - 6);
+ }
+ for (const o of ['S', 'G']) if (!S.winner && inCheck(S.board, o)) {
+  const k = kingPos(S.board, o);
+  if (k) { const c = cellC(k.x, k.y); ctx.strokeStyle = 'rgba(230,50,40,' + (0.6 + Math.sin(T * 6) * 0.3) + ')'; ctx.lineWidth = 3; ctx.strokeRect(c.px - CELL / 2 + 4, c.py - CELL / 2 + 4, CELL - 8, CELL - 8); const kp = S.board[k.y][k.x]; if (kp.face !== 'dizzy') kp.face = 'scared'; }
+ }
+ if (anim && anim.kind === 'drop') { // 召喚の魔法陣
+  const c = cellC(anim.gx, anim.gy);
+  ctx.strokeStyle = 'rgba(140,220,255,0.85)'; ctx.lineWidth = 2.5;
+  ctx.setLineDash([8, 6]); ctx.lineDashOffset = -T * 30;
+  ctx.beginPath(); ctx.arc(c.px, c.py, 27, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(c.px, c.py, 19, 0, Math.PI * 2); ctx.stroke();
+  ctx.setLineDash([]);
+ }
+ for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+  const p = S.board[y][x];
+  if (p) {
+   if (selected && selected.x === x && selected.y === y && !busy) p.py -= 0; // 選択中はdrawPiece内で跳ねさせない（位置は固定）
+   drawPiece(ctx, p, 1, !!(anim && anim.kind === 'walk' && anim.piece === p));
+  }
+ }
+ if (dying) drawPiece(ctx, dying, 1, false);
+ if (burstT > 0 && dying) {
+  ctx.fillStyle = 'rgba(255,120,40,' + Math.min(1, burstT * 3) + ')';
+  ctx.font = 'bold 32px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('💥', dying.px, dying.py - 30);
+  ctx.textAlign = 'left';
+ }
+ drawParticles();
+ drawStand('S');
+ for (const pp of pops) {
+  const k = pp.t / pp.dur;
+  const sc = pp.t < 0.18 ? 0.4 + (pp.t / 0.18) * 0.85 : 1.25 - 0.25 * Math.min(1, (pp.t - 0.18) / 0.2);
+  ctx.save();
+  ctx.translate(pp.x, pp.y - k * 26);
+  ctx.scale(sc, sc);
+  ctx.globalAlpha = k > 0.7 ? 1 - (k - 0.7) / 0.3 : 1;
+  ctx.font = 'bold ' + pp.size + 'px sans-serif'; ctx.textAlign = 'center';
+  ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(30,20,8,0.85)';
+  ctx.strokeText(pp.text, 0, 0);
+  ctx.fillStyle = pp.color;
+  ctx.fillText(pp.text, 0, 0);
+  ctx.restore();
+ }
+ ctx.restore();
+ const btn = (x, y, w, label, fn, col) => {
+  ctx.fillStyle = col || '#3a4568';
+  ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x, y, w, 42, 9); else ctx.rect(x, y, w, 42); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText(label, x + w / 2, y + 27); ctx.textAlign = 'left';
+  hit(x, y, w, 42, fn);
+ };
+ ctx.fillStyle = '#9fb2d8'; ctx.font = '13px sans-serif';
+ ctx.fillText('あなた：' + (playerSide === 'S' ? '先手' : '後手') + '　戦績：あなた ' + score.win + '勝 / AI ' + score.loss + '勝 / 千日手 ' + score.draw + '回', 30, 600);
+ btn(30, 606, 170, '🔄 はじめから', () => { if (!busy) { sidePick = true; newGame(); selected = null; selStand = null; selTargets = []; particles = []; pops = []; celebrateT = 0; bannerT = 0; syncVisuals(); } });
+ btn(214, 606, 140, '🏳 投了する', () => { if (!busy && !sidePick && !S.winner && !S.draw) { S.winner = aiSide(); S.endReason = '投了'; banner('投了'); if (!scoreCounted) { scoreCounted = true; score.loss++; } celebrateT = 3; } });
+ btn(368, 606, 82, soundOn ? '🔊 音' : '🔇 音', () => { soundOn = !soundOn; });
+ ctx.fillStyle = '#9fb2d8'; ctx.font = '13px sans-serif';
+ ctx.fillText('駒は歩いて移動します。取る時はバトル！ 成れる時は選べます。', 30, 682);
+ if (bannerT > 0) {
+  const k = bannerT > 0.95 ? (1.15 - bannerT) / 0.2 : 1;
+  ctx.fillStyle = 'rgba(10,8,4,0.55)'; ctx.fillRect(0, 300, 480, 96);
+  ctx.save();
+  ctx.translate(240, 356);
+  ctx.scale(0.5 + 0.5 * Math.min(1, k), 0.5 + 0.5 * Math.min(1, k));
+  ctx.globalAlpha = Math.min(1, bannerT / 0.25);
+  ctx.font = 'bold 52px sans-serif'; ctx.textAlign = 'center';
+  ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(30,20,8,0.9)';
+  ctx.strokeText(bannerText, 0, 0);
+  ctx.fillStyle = bannerText === '王手！' ? '#ff6a55' : '#ffd76a';
+  ctx.fillText(bannerText, 0, 0);
+  ctx.restore();
+ }
+ if (promoModal) {
+  ctx.fillStyle = 'rgba(5,6,12,0.6)'; ctx.fillRect(0, 0, 480, 720);
+  ctx.fillStyle = '#f4efe2'; ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(90, 300, 300, 130, 12); else ctx.rect(90, 300, 300, 130); ctx.fill();
+  ctx.fillStyle = '#2b241c'; ctx.font = 'bold 17px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('成りますか？', 240, 338);
+  ctx.textAlign = 'left';
+  btn(110, 360, 120, '✨ 成る', () => { const m = promoModal.promote; promoModal = null; doPlayerMove(m); }, '#c8862a');
+  btn(250, 360, 120, '成らない', () => { const m = promoModal.decline; promoModal = null; doPlayerMove(m); });
+ }
+ if (sidePick) {
+  ctx.fillStyle = 'rgba(5,6,12,0.62)'; ctx.fillRect(0, 0, 480, 720);
+  ctx.fillStyle = '#f4efe2'; ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(70, 246, 340, 216, 12); else ctx.rect(70, 246, 340, 216); ctx.fill();
+  ctx.fillStyle = '#2b241c'; ctx.textAlign = 'center';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('🚶 歩く駒将棋（5五）', 240, 292);
+  ctx.font = '15px sans-serif';
+  ctx.fillText('先手・後手を選んでください', 240, 324);
+  ctx.textAlign = 'left';
+  btn(92, 344, 128, '☖ 先手', () => startGame('S'), '#c8862a');
+  btn(260, 344, 128, '☗ 後手', () => startGame('G'));
+  ctx.fillStyle = '#6a5c48'; ctx.font = '12.5px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('後手を選ぶと、AIが先に指します', 240, 416);
+  ctx.fillText('打ち歩詰めは反則負け／千日手は先後を変えて打ち直し', 240, 438);
+  ctx.textAlign = 'left';
+ }
+}
+// ================= 入力・進行 =================
+function afterMoveFx() {
+ if (S.winner) {
+  if (!scoreCounted) { scoreCounted = true; if (S.winner === playerSide) score.win++; else score.loss++; }
+  banner(S.endReason === '投了' ? '投了' : S.endReason.includes('打ち歩詰め') ? '反則負け！' : S.endReason.includes('千日手') ? '千日手！' : '詰み！');
+  celebrateT = 3;
+  tone(523, 0.12, 'triangle', 0.05); tone(659, 0.12, 'triangle', 0.05, 0.13); tone(784, 0.22, 'triangle', 0.05, 0.26);
+ } else if (S.draw) {
+  // 千日手：先後を変えて打ち直し
+  if (!scoreCounted) { scoreCounted = true; score.draw++; }
+  banner('千日手');
+  tone(392, 0.14, 'triangle', 0.05); tone(392, 0.2, 'triangle', 0.05, 0.18);
+  setTimeout(() => {
+   if (!S.draw || S.winner || sidePick) return;
+   pop('先後を変えて打ち直し！', 240, 120, 30, '#ffd76a');
+   startGame(aiSide()); // 今のAI側＝次のプレイヤー側
+  }, 2100);
+ } else if (inCheck(S.board, S.turn)) {
+  banner('王手！');
+  tone(880, 0.09, 'square', 0.04); tone(880, 0.13, 'square', 0.04, 0.13);
+ }
+}
+function startGame(side) {
+ playerSide = side;
+ sidePick = false;
+ scoreCounted = false;
+ newGame();
+ selected = null; selStand = null; selTargets = []; particles = []; pops = []; celebrateT = 0; bannerT = 0;
+ syncVisuals();
+ if (S.turn === aiSide()) setTimeout(aiMove, 900); // 後手のときはAIが先手で指す
+}
+function aiMove() {
+ if (sidePick || S.winner || S.draw) return;
+ const am = aiChoose(aiSide());
+ if (am) startMoveAnim(am, afterMoveFx);
+}
+function selectStand(t) {
+ if (busy || sidePick || S.turn !== playerSide || S.winner || S.draw) return;
+ selected = null;
+ selStand = selStand === t ? null : t;
+ // 歩のときは打ち歩詰めの場所（foul）も含めて表示する
+ selTargets = selStand ? legalMoves(playerSide, false, true).filter(m => m.drop === t) : [];
+}
+function doPlayerMove(m) {
+ selected = null; selStand = null; selTargets = [];
+ startMoveAnim(m, () => {
+  afterMoveFx();
+  if (!S.winner && !S.draw) setTimeout(aiMove, 600);
+ });
+}
+cv.addEventListener('pointerdown', () => { try { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } catch (e) {} });
+cv.addEventListener('pointerup', (e) => {
+ const rect = cv.getBoundingClientRect();
+ const x = (e.clientX - rect.left) * (480 / rect.width), y = (e.clientY - rect.top) * (720 / rect.height);
+ for (let i = hits.length - 1; i >= 0; i--) {
+  const h = hits[i];
+  if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) { h.fn(); return; }
+ }
+ if (busy || sidePick || S.turn !== playerSide || S.winner || S.draw || promoModal) return;
+ if (x >= OX && x < OX + CELL * 5 && y >= OY && y < OY + CELL * 5) {
+  let cx = Math.floor((x - OX) / CELL), cy = Math.floor((y - OY) / CELL);
+  if (playerSide === 'G') { cx = 4 - cx; cy = 4 - cy; } // 後手表示は盤が180度回転
+  const target = selTargets.find(m => m.tx === cx && m.ty === cy);
+  if (target) {
+   const variants = selTargets.filter(m => m.tx === cx && m.ty === cy);
+   if (variants.length > 1) {
+    promoModal = { promote: variants.find(m => m.promote), decline: variants.find(m => !m.promote) };
+    return;
+   }
+   doPlayerMove(target);
+   return;
+  }
+  const p = S.board[cy][cx];
+  if (p && p.owner === playerSide) {
+   selStand = null;
+   selected = { x: cx, y: cy };
+   selTargets = legalMoves(playerSide).filter(m => m.fx === cx && m.fy === cy);
+  } else { selected = null; selTargets = []; selStand = null; }
+ }
+});
+newGame();
+syncVisuals();
+let lastNow = performance.now();
+function frame(now) {
+ const dt = Math.min(0.05, (now - lastNow) / 1000);
+ lastNow = now;
+ update(dt);
+ syncVisuals();
+ draw();
+ requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.__shogi = { S, newGame, legalMoves, applyMoveLogical, inCheck, aiChoose, pseudoMovesFrom, kingPos, positionKey, startGame, getPlayerSide: () => playerSide, isSidePick: () => sidePick, getScore: () => score };
+</script>
+
+</body>
+</html>
